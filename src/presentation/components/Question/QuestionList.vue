@@ -7,6 +7,7 @@ import RecycleBinButton from "../common/RecycleBinButton.vue";
 import AddFabButton from "../common/AddFabButton.vue";
 import ContextMenu, { type MenuItem } from "../common/ContextMenu.vue";
 import DropdownMenu from "../common/DropdownMenu.vue";
+import QuestionEditDialog from "./QuestionEditDialog.vue";
 
 const showToast = inject<(message: string) => void>("showToast");
 
@@ -70,18 +71,9 @@ const currentQuestion = ref({
 
 // 编辑对话框状态
 const showEditDialog = ref(false);
-const editQuestionText = ref("");
-const isEditing = ref(false);
-
-// 编辑问题输入框 ref，用于弹窗打开时聚焦
-const editQuestionInput = ref<HTMLInputElement | null>(null);
-
-// 编辑弹窗打开时聚焦到输入框
-watch(showEditDialog, async (show) => {
-  if (show) {
-    await nextTick();
-    editQuestionInput.value?.focus();
-  }
+const editTarget = ref({
+  questionId: "",
+  initialText: "",
 });
 
 // 拖拽状态
@@ -189,40 +181,19 @@ async function handleDeleteClick() {
   currentQuestion.value.questionText = "";
 }
 
-// 编辑功能
+// 编辑功能：打开共享的编辑问题对话框
 function handleEditClick() {
   contextMenu.value.show = false;
-  editQuestionText.value = currentQuestion.value.questionText;
+  editTarget.value = {
+    questionId: currentQuestion.value.questionId,
+    initialText: currentQuestion.value.questionText,
+  };
   showEditDialog.value = true;
 }
 
-async function confirmEdit() {
-  if (!currentQuestion.value.questionId || !editQuestionText.value.trim()) {
-    // 空问题不允许保存，提示并保持对话框打开
-    if (!editQuestionText.value.trim()) {
-      showToast?.("问题不能为空");
-    }
-    return;
-  }
-
-  isEditing.value = true;
-  try {
-    await documentStore.updateQuestionText(
-      currentQuestion.value.questionId,
-      editQuestionText.value.trim(),
-    );
-    showEditDialog.value = false;
-    editQuestionText.value = "";
-    currentQuestion.value.questionId = "";
-    currentQuestion.value.questionText = "";
-  } finally {
-    isEditing.value = false;
-  }
-}
-
-function cancelEdit() {
+function closeEditDialog() {
   showEditDialog.value = false;
-  editQuestionText.value = "";
+  editTarget.value = { questionId: "", initialText: "" };
   currentQuestion.value.questionId = "";
   currentQuestion.value.questionText = "";
 }
@@ -449,32 +420,12 @@ onMounted(async () => {
     />
 
     <!-- 编辑问题对话框 -->
-    <div v-if="showEditDialog" class="add-question-model">
-      <div class="dialog">
-        <h3>编辑问题</h3>
-        <div class="dialog-field">
-          <label>问题文本</label>
-          <input
-            ref="editQuestionInput"
-            v-model="editQuestionText"
-            type="text"
-            placeholder="请输入问题"
-            class="dialog-input"
-            @keyup.enter="confirmEdit"
-          />
-        </div>
-        <div class="dialog-actions">
-          <button class="btn-secondary" @click="cancelEdit">取消</button>
-          <button
-            class="btn-primary"
-            :disabled="!editQuestionText.trim() || isEditing"
-            @click="confirmEdit"
-          >
-            {{ isEditing ? "保存中..." : "保存" }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <QuestionEditDialog
+      v-if="showEditDialog"
+      :question-id="editTarget.questionId"
+      :initial-text="editTarget.initialText"
+      @close="closeEditDialog"
+    />
   </div>
 </template>
 

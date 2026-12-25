@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, inject, computed } from "vue";
 import ContextMenu, { type MenuItem } from "../common/ContextMenu.vue";
+import BubbleHoverActions from "./BubbleHoverActions.vue";
+import QuestionEditDialog from "../Question/QuestionEditDialog.vue";
 
 interface Props {
   text: string;
@@ -22,10 +24,16 @@ const contextMenu = ref({
   y: 0,
 });
 
+const showEditDialog = ref(false);
+
 const contextMenuItems = computed<MenuItem[]>(() => [
   {
     text: "复制",
     action: copyText,
+  },
+  {
+    text: "编辑",
+    action: openEditDialog,
   },
   {
     text: "在问题列表中显示",
@@ -51,9 +59,18 @@ function closeContextMenu() {
 }
 
 async function copyText() {
-  await navigator.clipboard.writeText(props.text);
-  showToast("问题已复制");
+  try {
+    await navigator.clipboard.writeText(props.text);
+    showToast("问题已复制");
+  } catch {
+    showToast("复制失败");
+  }
   closeContextMenu();
+}
+
+function openEditDialog() {
+  closeContextMenu();
+  showEditDialog.value = true;
 }
 
 function showInQuestionList() {
@@ -71,6 +88,13 @@ function showInDocumentList() {
   <div class="question-bubble">
     <div class="question-bubble__content" @contextmenu="handleContextMenu">
       {{ text }}
+      <BubbleHoverActions
+        group-label="问题操作"
+        copy-label="复制问题"
+        edit-label="编辑问题"
+        @copy="copyText"
+        @edit="openEditDialog"
+      />
     </div>
     <!-- 右键菜单 -->
     <ContextMenu
@@ -79,6 +103,13 @@ function showInDocumentList() {
       :y="contextMenu.y"
       :items="contextMenuItems"
       @close="closeContextMenu"
+    />
+    <!-- 编辑问题对话框 -->
+    <QuestionEditDialog
+      v-if="showEditDialog"
+      :question-id="questionId"
+      :initial-text="text"
+      @close="showEditDialog = false"
     />
   </div>
 </template>
@@ -95,6 +126,7 @@ function showInDocumentList() {
 }
 
 .question-bubble__content {
+  position: relative;
   padding: 12px 16px;
   background-color: var(--color-primary); /* 主题色（蓝色/紫色等） */
   color: white; /* 固定白色文字 */
@@ -102,5 +134,12 @@ function showInDocumentList() {
   font-size: 14px;
   line-height: 1.5;
   word-wrap: break-word;
+}
+
+/* 悬浮操作条：仅悬停气泡或键盘焦点进入时显示（组件自身再控制折叠/展开） */
+.question-bubble__content:hover :deep(.bubble-actions),
+.question-bubble__content:focus-within :deep(.bubble-actions) {
+  opacity: 1;
+  pointer-events: auto;
 }
 </style>

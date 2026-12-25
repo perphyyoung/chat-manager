@@ -3,6 +3,7 @@ import { ref, computed, inject, watch, nextTick, onBeforeUnmount } from "vue";
 import MarkdownRenderer from "./MarkdownRenderer.vue";
 import AnswerEditor from "./AnswerEditor.vue";
 import ContextMenu, { type MenuItem } from "../common/ContextMenu.vue";
+import BubbleHoverActions from "./BubbleHoverActions.vue";
 import { useDocumentStore } from "../../stores/document";
 import { useSettingsStore } from "../../stores/settings";
 
@@ -140,13 +141,17 @@ async function formatContent() {
 }
 
 async function copyContent() {
-  await navigator.clipboard.writeText(props.content);
-  showToast("回答已复制");
+  try {
+    await navigator.clipboard.writeText(props.content);
+    showToast("回答已复制");
+  } catch {
+    showToast("复制失败");
+  }
   closeContextMenu();
 }
 
 function startEdit() {
-  // 通过右键菜单编辑
+  // 右键菜单与悬浮入口共用
   isEditing.value = true;
   closeContextMenu();
 }
@@ -180,7 +185,7 @@ function closeContextMenu() {
         v-if="hasOverflow && isExpanded"
         class="answer-bubble__toggle answer-bubble__toggle--top"
         type="button"
-        aria-label="收起回答（右上角）"
+        aria-label="收起回答（顶部）"
         aria-expanded="true"
         @click="handleToggle"
       >
@@ -198,12 +203,19 @@ function closeContextMenu() {
         v-if="hasOverflow"
         class="answer-bubble__toggle answer-bubble__toggle--bottom"
         type="button"
-        :aria-label="isExpanded ? '收起回答（右下角）' : '展开全文'"
+        :aria-label="isExpanded ? '收起回答（底部）' : '展开全文'"
         :aria-expanded="isExpanded"
         @click="handleToggle"
       >
         {{ isExpanded ? "收起" : "展开全文" }}
       </button>
+      <BubbleHoverActions
+        group-label="回答操作"
+        copy-label="复制回答"
+        edit-label="编辑回答"
+        @copy="copyContent"
+        @edit="startEdit"
+      />
     </div>
 
     <!-- 右键菜单 -->
@@ -263,10 +275,11 @@ function closeContextMenu() {
   overflow: hidden;
 }
 
-/* 展开/收起入口：压在上下边框线上，不占布局行，展开/收起不引起正文跳变 */
+/* 展开/收起入口：压在上下边框线上，不占布局行，展开/收起不引起正文跳变；
+ * 居中放置，把右上角让给悬浮操作条 */
 .answer-bubble__toggle {
   position: absolute;
-  right: 14px;
+  left: 50%;
   z-index: 1;
   padding: 0 6px;
   background-color: var(--color-surface);
@@ -280,15 +293,22 @@ function closeContextMenu() {
 
 .answer-bubble__toggle--top {
   top: 0;
-  transform: translateY(-50%);
+  transform: translate(-50%, -50%);
 }
 
 .answer-bubble__toggle--bottom {
   bottom: 0;
-  transform: translateY(50%);
+  transform: translate(-50%, 50%);
 }
 
 .answer-bubble__toggle:hover {
   color: var(--color-primary);
+}
+
+/* 悬浮操作条：仅悬停气泡或键盘焦点进入时显示（组件自身再控制折叠/展开） */
+.answer-bubble__content:hover :deep(.bubble-actions),
+.answer-bubble__content:focus-within :deep(.bubble-actions) {
+  opacity: 1;
+  pointer-events: auto;
 }
 </style>
