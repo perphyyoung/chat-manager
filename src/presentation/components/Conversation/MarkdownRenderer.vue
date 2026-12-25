@@ -6,16 +6,20 @@ import TagBadge from "../common/TagBadge.vue";
 
 interface Props {
   content: string;
+  /** 编辑分栏预览：给顶层块附加源码行锚点；同时不做搜索高亮，避免破坏属性 */
+  sourceLinked?: boolean;
 }
 
 const props = defineProps<Props>();
 const documentStore = useDocumentStore();
 
-const parsed = computed(() => parseMarkdown(props.content));
+const parsed = computed(() =>
+  parseMarkdown(props.content, { sourceLinked: props.sourceLinked === true }),
+);
 
 const renderedHtml = computed(() => {
   const { html } = parsed.value;
-  if (documentStore.highlightText) {
+  if (!props.sourceLinked && documentStore.highlightText) {
     return highlightSearchText(html, documentStore.highlightText, documentStore.highlightRegexMode);
   }
   return html;

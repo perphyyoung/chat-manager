@@ -5,10 +5,13 @@ import MarkdownRenderer from "./MarkdownRenderer.vue";
 import {
   ANSWER_EDIT_VIEW_STORAGE_KEY,
   ANSWER_SPLIT_MIN_WIDTH,
+  findPreviewBlockForLine,
   isAnswerEditView,
+  lineFromBlockClick,
   mapScrollTop,
   resolveAnswerEditView,
   type AnswerEditView,
+  type SourceLineSpan,
 } from "./answerEditView";
 
 const showToast = inject("showToast") as (message: string) => void;
@@ -50,6 +53,8 @@ const {
   setContent,
   undo,
   redo,
+  highlightLine,
+  clearLineHighlight,
 } = useCodeMirror({
   initialContent: props.content,
   showLineNumbers: true,
@@ -59,6 +64,7 @@ const {
     isContentEmpty.value = !content.trim();
     draftContent.value = content;
   },
+  onLineClick: (line) => locatePreviewLine(line),
 });
 // 回答内容是否为空：空时禁用保存按钮，阻止保存空内容
 const isContentEmpty = ref(!props.content.trim());
@@ -109,13 +115,31 @@ function setEditView(view: AnswerEditView) {
   }
 }
 
-// —— 分栏简化滚动同步：按滚动比例双向映射，程序化写入期间抑制另一侧回写 ——
+// —— 分栏滚动同步：按滚动比例双向映射；程序化写入用计数抑制回写（含点击定位滚动） ——
 let sourceScrollEl: HTMLElement | null = null;
-let suppressSourceScroll = false;
-let suppressPreviewScroll = false;
+let suppressSourceScroll = 0;
+let suppressPreviewScroll = 0;
+
+function holdScrollSync(pane: "source" | "preview"): () => void {
+  if (pane === "source") suppressSourceScroll += 1;
+  else suppressPreviewScroll += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (pane === "source") suppressSourceScroll = Math.max(0, suppressSourceScroll - 1);
+    else suppressPreviewScroll = Math.max(0, suppressPreviewScroll - 1);
+  };
+}
+
+// 瞬时程序化滚动：两帧后再释放抑制（滚动事件在帧内派发，早于 rAF 回调）
+function markProgrammaticScroll(pane: "source" | "preview"): void {
+  const release = holdScrollSync(pane);
+  requestAnimationFrame(() => requestAnimationFrame(release));
+}
 
 function onSourceScroll() {
-  if (suppressSourceScroll || editView.value !== "split") return;
+  if (suppressSourceScroll > 0 || editView.value !== "split") return;
   const previewEl = previewScrollRef.value;
   if (!sourceScrollEl || !previewEl) return;
   const sourceMax = sourceScrollEl.scrollHeight - sourceScrollEl.clientHeight;
@@ -123,17 +147,12 @@ function onSourceScroll() {
   if (sourceMax <= 0 || previewMax <= 0) return;
   const target = mapScrollTop(sourceScrollEl.scrollTop, sourceMax, previewMax);
   if (Math.abs(previewEl.scrollTop - target) < 1) return;
-  suppressPreviewScroll = true;
+  markProgrammaticScroll("preview");
   previewEl.scrollTop = target;
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
-      suppressPreviewScroll = false;
-    }),
-  );
 }
 
 function onPreviewScroll() {
-  if (suppressPreviewScroll || editView.value !== "split") return;
+  if (suppressPreviewScroll > 0 || editView.value !== "split") return;
   const previewEl = previewScrollRef.value;
   if (!previewEl || !sourceScrollEl) return;
   const sourceMax = sourceScrollEl.scrollHeight - sourceScrollEl.clientHeight;
@@ -141,13 +160,8 @@ function onPreviewScroll() {
   if (sourceMax <= 0 || previewMax <= 0) return;
   const target = mapScrollTop(previewEl.scrollTop, previewMax, sourceMax);
   if (Math.abs(sourceScrollEl.scrollTop - target) < 1) return;
-  suppressSourceScroll = true;
+  markProgrammaticScroll("source");
   sourceScrollEl.scrollTop = target;
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
-      suppressSourceScroll = false;
-    }),
-  );
 }
 
 function bindSourceScroll() {
@@ -161,9 +175,124 @@ function unbindSourceScroll() {
   sourceScrollEl = null;
 }
 
+// —— 分栏双向点击高亮（仅分栏生效；到行级，不改选区、不抢焦点） ——
+const LOCATE_FLASH_MS = 1200;
+const PREVIEW_LOCATED_CLASS = "is-preview-located";
+let previewLocateSeq = 0;
+let previewLocatedTimer: ReturnType<typeof setTimeout> | undefined;
+let locatedPreviewBlock: HTMLElement | null = null;
+let sourceLineLocatedTimer: ReturnType<typeof setTimeout> | undefined;
+
+function previewLeafBlocks(previewEl: HTMLElement): HTMLElement[] {
+  return Array.from(previewEl.querySelectorAll<HTMLElement>("[data-source-line]")).filter((el) => {
+    if (el.querySelector("[data-source-line]")) return false;
+    const start = Number(el.dataset.sourceLine);
+    return Number.isInteger(start) && start >= 1;
+  });
+}
+
+function clearPreviewLocated(): void {
+  if (previewLocatedTimer) clearTimeout(previewLocatedTimer);
+  previewLocatedTimer = undefined;
+  locatedPreviewBlock?.classList.remove(PREVIEW_LOCATED_CLASS);
+  locatedPreviewBlock = null;
+}
+
+function flashPreviewBlock(block: HTMLElement): void {
+  locatedPreviewBlock?.classList.remove(PREVIEW_LOCATED_CLASS);
+  locatedPreviewBlock = block;
+  block.classList.add(PREVIEW_LOCATED_CLASS);
+  clearTimeout(previewLocatedTimer);
+  previewLocatedTimer = setTimeout(() => {
+    block.classList.remove(PREVIEW_LOCATED_CLASS);
+    if (locatedPreviewBlock === block) locatedPreviewBlock = null;
+    previewLocatedTimer = undefined;
+  }, LOCATE_FLASH_MS);
+}
+
+// 源码点击任意行 → 预览对应块短暂描边并滚动到可见（不联动反向滚动）
+function locatePreviewLine(line: number): void {
+  if (editView.value !== "split") return;
+  const previewEl = previewScrollRef.value;
+  if (!previewEl) return;
+  const blocks = previewLeafBlocks(previewEl);
+  const spans: SourceLineSpan[] = blocks.map((el) => {
+    const startLine = Number(el.dataset.sourceLine);
+    const rawEndLine = Number(el.dataset.sourceEndLine ?? el.dataset.sourceLine);
+    return {
+      startLine,
+      endLine: Number.isInteger(rawEndLine) && rawEndLine >= startLine ? rawEndLine : startLine,
+    };
+  });
+  const index = findPreviewBlockForLine(spans, line);
+  if (index < 0) return;
+  const block = blocks[index]!;
+  const seq = ++previewLocateSeq;
+  const previewRect = previewEl.getBoundingClientRect();
+  const blockRect = block.getBoundingClientRect();
+  const inView = blockRect.top >= previewRect.top && blockRect.bottom <= previewRect.bottom;
+  if (!inView) {
+    const top = previewEl.scrollTop + blockRect.top - previewRect.top - previewEl.clientHeight / 3;
+    markProgrammaticScroll("preview");
+    previewEl.scrollTop = Math.max(0, top);
+  }
+  // 快速连点时丢弃被中断的过期回调
+  if (seq !== previewLocateSeq) return;
+  flashPreviewBlock(block);
+}
+
+function clearSourceLineLocated(): void {
+  if (sourceLineLocatedTimer) clearTimeout(sourceLineLocatedTimer);
+  sourceLineLocatedTimer = undefined;
+}
+
+// 预览点击任意块 → 源码对应行短暂高亮并滚动到可见（不改选区、不抢焦点、不联动预览）
+function locateSourceLine(line: number): void {
+  if (editView.value !== "split") return;
+  const view = editorView.value;
+  const scrollEl = sourceScrollEl;
+  if (!view || !scrollEl) return;
+  const safeLine = Math.min(Math.max(1, line), view.state.doc.lines);
+  const lineInfo = view.state.doc.line(safeLine);
+  clearSourceLineLocated();
+  highlightLine(safeLine);
+  const block = view.lineBlockAt(lineInfo.from);
+  const viewTop = scrollEl.scrollTop;
+  const viewBottom = viewTop + scrollEl.clientHeight;
+  if (block.top < viewTop || block.top + block.height > viewBottom) {
+    markProgrammaticScroll("source");
+    scrollEl.scrollTop = Math.max(0, block.top - scrollEl.clientHeight / 3);
+  }
+  sourceLineLocatedTimer = setTimeout(() => {
+    clearLineHighlight();
+    sourceLineLocatedTimer = undefined;
+  }, LOCATE_FLASH_MS);
+}
+
+function onPreviewClick(event: MouseEvent): void {
+  if (editView.value !== "split") return;
+  const target = event.target as HTMLElement | null;
+  if (!target) return;
+  // 双击选词/三击、拖选文本时不触发定位；链接/按钮等交互元素各自处理
+  if (event.detail > 1 || window.getSelection()?.toString()) return;
+  if (target.closest("button, a, input, label")) return;
+  const block = target.closest<HTMLElement>("[data-source-line]");
+  if (!block) return;
+  const startLine = Number(block.dataset.sourceLine);
+  const rawEndLine = Number(block.dataset.sourceEndLine ?? block.dataset.sourceLine);
+  if (!Number.isInteger(startLine) || startLine < 1) return;
+  const endLine = Number.isInteger(rawEndLine) && rawEndLine >= startLine ? rawEndLine : startLine;
+  const rect = block.getBoundingClientRect();
+  const line = lineFromBlockClick(startLine, endLine, rect.top, rect.height, event.clientY);
+  locateSourceLine(line);
+}
+
 // 切换视图：进入分栏/预览立即刷新预览；从隐藏切回时重新测量 CodeMirror 尺寸
 watch(editView, async (view) => {
   clearTimeout(previewTimer);
+  clearPreviewLocated();
+  clearSourceLineLocated();
+  clearLineHighlight();
   if (view !== "source") {
     previewContent.value = draftContent.value;
   }
@@ -178,6 +307,7 @@ watch(editView, async (view) => {
       const sourceMax = sourceScrollEl.scrollHeight - sourceScrollEl.clientHeight;
       const previewMax = previewEl.scrollHeight - previewEl.clientHeight;
       if (sourceMax > 0 && previewMax > 0) {
+        markProgrammaticScroll("preview");
         previewEl.scrollTop = mapScrollTop(sourceScrollEl.scrollTop, sourceMax, previewMax);
       }
     }
@@ -207,6 +337,8 @@ onBeforeUnmount(() => {
   containerResizeObserver?.disconnect();
   containerResizeObserver = null;
   clearTimeout(previewTimer);
+  clearPreviewLocated();
+  clearSourceLineLocated();
   unbindSourceScroll();
 });
 
@@ -217,6 +349,8 @@ watch(
     if (newModelValue) {
       draftContent.value = newContent as string;
       previewContent.value = newContent as string;
+      suppressSourceScroll = 0;
+      suppressPreviewScroll = 0;
       nextTick(() => {
         // 每次打开编辑器时重新初始化，使用最新的 content
         destroyCodeMirror();
@@ -225,9 +359,11 @@ watch(
       });
     } else {
       clearTimeout(previewTimer);
+      clearPreviewLocated();
+      clearSourceLineLocated();
+      suppressSourceScroll = 0;
+      suppressPreviewScroll = 0;
       unbindSourceScroll();
-      suppressSourceScroll = false;
-      suppressPreviewScroll = false;
       destroyCodeMirror();
     }
   },
@@ -352,8 +488,9 @@ defineExpose({
             aria-label="Markdown 预览"
             tabindex="0"
             @scroll="onPreviewScroll"
+            @click="onPreviewClick"
           >
-            <MarkdownRenderer :content="previewContent" />
+            <MarkdownRenderer :content="previewContent" source-linked />
           </div>
         </div>
         <!-- 快捷键说明浮层 -->
@@ -818,5 +955,16 @@ kbd {
 .fullscreen-edit-preview:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: -2px;
+}
+
+/* 分栏双向点击定位高亮：预览块描边 / 源码对应行底色 */
+.fullscreen-edit-preview :deep(.is-preview-located) {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+.fullscreen-edit-editor :deep(.cm-source-line-located) {
+  background: rgb(96 165 250 / 0.18);
+  box-shadow: inset 2px 0 0 #60a5fa;
 }
 </style>

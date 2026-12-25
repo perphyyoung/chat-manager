@@ -58,10 +58,7 @@ function resolveLang(lang?: string): string {
 }
 
 // 自定义代码块渲染：Shiki 高亮 HTML 自带主题内联样式（背景/前景色），保留其 <pre> 属性让主题生效
-export const marked = new Marked();
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const renderer = new (marked as any).Renderer();
-renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
+function renderCodeBlock({ text, lang }: { text: string; lang?: string }): string {
   const codeText = text.replace(/\n$/, "");
   const shikiHtml = highlighter.codeToHtml(codeText, {
     lang: resolveLang(lang),
@@ -76,7 +73,12 @@ renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
   const lineNumbers = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
   const lines = `<span class="code-lines" aria-hidden="true">${lineNumbers}</span>`;
   return `<pre${preAttrs}>${badge}<button class="code-copy-btn" type="button">复制</button>${lines}${inner}</pre>`;
-};
+}
+
+export const marked = new Marked();
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const renderer = new (marked as any).Renderer();
+renderer.code = renderCodeBlock;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 marked.setOptions({ renderer } as any);
 
@@ -85,38 +87,125 @@ marked.setOptions({
   gfm: true, // 支持 GitHub Flavored Markdown
 });
 
+interface SourceLineToken {
+  raw?: string;
+  sourceLine?: number;
+  sourceEndLine?: number;
+}
+
+// 独立的 Marked 实例：仅在编辑预览需要时给顶层块附加 data-source-line / data-source-end-line，
+// 避免影响普通气泡渲染的 HTML
+const sourceMarked = new Marked({ breaks: true, gfm: true });
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const sourceRenderer = new (sourceMarked as any).Renderer();
+const sourceBlockRenderers = [
+  "heading",
+  "paragraph",
+  "blockquote",
+  "list",
+  "table",
+  "html",
+  "hr",
+] as const;
+
+function addSourceLineAttrs(html: string, token: SourceLineToken): string {
+  if (typeof token.sourceLine !== "number") return html;
+  const endLine = typeof token.sourceEndLine === "number" ? token.sourceEndLine : token.sourceLine;
+  const attrs = ` data-source-line="${token.sourceLine}" data-source-end-line="${endLine}"`;
+  return html.replace(/^<([a-zA-Z][\w-]*)/, `<$1${attrs}`);
+}
+
+for (const name of sourceBlockRenderers) {
+  const original = sourceRenderer[name];
+  sourceRenderer[name] = function (this: unknown, token: SourceLineToken) {
+    return addSourceLineAttrs(String(original.call(this, token)), token);
+  };
+}
+
+sourceRenderer.code = function (token: SourceLineToken & { text: string; lang?: string }) {
+  return addSourceLineAttrs(renderCodeBlock(token), token);
+};
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+sourceMarked.setOptions({ renderer: sourceRenderer } as any);
+
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+// marked v18 的 token 没有 markdown-it 的 map，这里按 raw 在原文中的偏移推导顶层块起止行
+function annotateSourceLines(body: string, tokens: SourceLineToken[], lineOffset: number): void {
+  let cursor = 0;
+  let currentLine = 1;
+  for (const token of tokens) {
+    const raw = typeof token.raw === "string" ? token.raw : "";
+    if (!raw) continue;
+    const index = body.indexOf(raw, cursor);
+    if (index >= 0) {
+      currentLine += countNewlines(body.slice(cursor, index));
+      cursor = index;
+    }
+    const trimmed = raw.replace(/[\r\n]+$/, "");
+    token.sourceLine = lineOffset + currentLine;
+    token.sourceEndLine = lineOffset + currentLine + countNewlines(trimmed);
+    currentLine += countNewlines(raw);
+    cursor += raw.length;
+  }
+}
+
+function renderSourceLinked(body: string, lineOffset: number): string {
+  const tokens = sourceMarked.lexer(body);
+  annotateSourceLines(body, tokens as unknown as SourceLineToken[], lineOffset);
+  return sourceMarked.parser(tokens) as string;
+}
+
 export interface ParsedMarkdown {
   frontmatter: Record<string, unknown> | null;
   html: string;
 }
 
+export interface ParseMarkdownOptions {
+  /** 为顶层块附加 data-source-line / data-source-end-line（编辑分栏点击定位用） */
+  sourceLinked?: boolean;
+}
+
 /**
  * 解析 Markdown 内容（含 YAML frontmatter）
  * @param content - Markdown 文本
+ * @param options - 渲染选项
  * @returns frontmatter 对象和渲染后的 HTML
  */
-export function parseMarkdown(content: string): ParsedMarkdown {
+export function parseMarkdown(content: string, options: ParseMarkdownOptions = {}): ParsedMarkdown {
+  const sourceLinked = options.sourceLinked === true;
+  const renderBody = (body: string, lineOffset: number): string =>
+    sourceLinked ? renderSourceLinked(body, lineOffset) : (marked.parse(body) as string);
+
   const match = content.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (match) {
     try {
       const frontmatter = load(match[1]!) as Record<string, unknown>;
-      const html = marked.parse(match[2]!) as string;
-      return { frontmatter, html };
+      const body = match[2]!;
+      const lineOffset = countNewlines(content.slice(0, content.length - body.length));
+      return { frontmatter, html: renderBody(body, lineOffset) };
     } catch {
       // YAML 解析失败时回退到整体渲染
-      return { frontmatter: null, html: marked.parse(content) as string };
+      return { frontmatter: null, html: renderBody(content, 0) };
     }
   }
-  return { frontmatter: null, html: marked.parse(content) as string };
+  return { frontmatter: null, html: renderBody(content, 0) };
 }
 
 /**
  * 在 HTML 中高亮搜索关键词
- * @param html - HTML 字符串
+ * @param html - 渲染后的 HTML
  * @param keyword - 搜索关键词（正则模式下为正则表达式）
  * @param regexMode - 是否正则模式：正则模式直接用 keyword 构造 RegExp 匹配；
- *                    普通模式按字面量匹配（多词逐个高亮，兼容 FTS5 分词匹配）
- * @returns 高亮后的 HTML 字符串
+ *                    普通模式按字面量匹配，多词逐个高亮（兼容 FTS5 分词匹配）
+ * @returns 高亮后的 HTML
  */
 export function highlightSearchText(html: string, keyword: string, regexMode = false): string {
   if (!keyword.trim()) return html;

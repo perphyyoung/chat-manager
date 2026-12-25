@@ -1,6 +1,6 @@
 import { ref, shallowRef, nextTick } from "vue";
-import { EditorView, keymap, lineNumbers, Decoration } from "@codemirror/view";
-import { EditorState, Compartment, type Range } from "@codemirror/state";
+import { EditorView, keymap, lineNumbers, Decoration, type DecorationSet } from "@codemirror/view";
+import { EditorState, Compartment, StateField, StateEffect, type Range } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { oneDark } from "@codemirror/theme-one-dark";
 import {
@@ -40,12 +40,35 @@ const codeFontDecorations = EditorView.decorations.compute(["doc"], (state) => {
   return Decoration.set(ranges, true);
 });
 
+// 分栏点击预览定位源码行：短暂高亮单行，不改选区；文档变化即清除，避免行号偏移
+const setSourceLineHighlight = StateEffect.define<number | null>();
+const sourceLineHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    let next = tr.docChanged ? Decoration.none : value.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (!effect.is(setSourceLineHighlight)) continue;
+      if (effect.value === null) {
+        next = Decoration.none;
+      } else {
+        next = Decoration.set([
+          Decoration.line({ class: "cm-source-line-located" }).range(effect.value),
+        ]);
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 interface UseCodeMirrorOptions {
   initialContent: string;
   showLineNumbers?: boolean;
   wordWrap?: boolean;
   onContentChange?: (content: string) => void;
   onSearchUpdate?: (index: number, count: number) => void;
+  /** 单击源码行（选区收起时）回调，用于分栏点击定位预览 */
+  onLineClick?: (line: number) => void;
 }
 
 /**
@@ -145,6 +168,19 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
           syntaxHighlighting(codeFontHighlighting), // 语法级字体：行内代码等宽、正文界面字体
           codeFontDecorations, // 围栏/缩进代码块等宽字体标记（与语言着色并存）
           search({ top: true }), // 官方搜索面板，显示在顶部
+          sourceLineHighlightField,
+          EditorView.domEventHandlers({
+            click(event, view) {
+              if (!options.onLineClick) return false;
+              if (event.button !== 0 || event.detail > 1) return false;
+              // 拖选/双击/三击形成的选区不当作定位点击
+              if (!view.state.selection.main.empty) return false;
+              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+              if (pos === null) return false;
+              options.onLineClick(view.state.doc.lineAt(pos).number);
+              return false;
+            },
+          }),
           // 自定义快捷键：Ctrl+D 删除当前行（defaultKeymap 未绑定），置于数组首位优先匹配
           keymap.of([
             { key: "Ctrl-d", run: deleteLine },
@@ -299,6 +335,22 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
   };
 
   /**
+   * 高亮单行（分栏点击预览定位源码用；不动选区，文档变化时自动清除）
+   */
+  const highlightLine = (line: number) => {
+    const view = editorView.value;
+    if (!view) return;
+    if (!Number.isInteger(line) || line < 1 || line > view.state.doc.lines) return;
+    view.dispatch({
+      effects: setSourceLineHighlight.of(view.state.doc.line(line).from),
+    });
+  };
+
+  const clearLineHighlight = () => {
+    editorView.value?.dispatch({ effects: setSourceLineHighlight.of(null) });
+  };
+
+  /**
    * 聚焦编辑器
    */
   const focus = () => {
@@ -321,6 +373,8 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
     setContent,
     undo,
     redo,
+    highlightLine,
+    clearLineHighlight,
     focus,
   };
 }
